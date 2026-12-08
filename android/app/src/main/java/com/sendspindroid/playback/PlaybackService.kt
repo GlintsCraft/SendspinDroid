@@ -1,5 +1,11 @@
 package com.sendspindroid.playback
 
+import android.os.SystemClock
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.combine
+import com.sendspindroid.AppVisibility
+import androidx.core.app.NotificationManagerCompat
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -435,6 +441,14 @@ class PlaybackService : MediaLibraryService() {
     private var becomingNoisyReceiver: BroadcastReceiver? = null
 
     companion object {
+        /**
+         * How many media sessions have been released while idle. A controller
+         * built before the last one is disconnected and has to be built again.
+         */
+        @Volatile
+        internal var sessionReleases = 0
+            private set
+
         // The artist image the server sends on its own artwork channel, for
         // the second page of the album art card. In-process: it is a few
         // tens of kilobytes that only the activity wants, not session
@@ -794,6 +808,15 @@ class PlaybackService : MediaLibraryService() {
         }
 
         sendSpinClient?.let { observeClient(it) }
+
+        // On a TV the media session comes and goes with what needs it.
+        serviceScope.launch {
+            combine(
+                _playbackState.map { it.playbackState == PlaybackStateType.PLAYING }
+                    .distinctUntilChanged(),
+                AppVisibility.visible,
+            ) { _, _ -> }.collect { updateSessionPresence() }
+        }
 
         // Initialize network evaluator for passive network monitoring
         networkEvaluator = NetworkEvaluator(this)
@@ -1913,6 +1936,9 @@ class PlaybackService : MediaLibraryService() {
      */
     @OptIn(UnstableApi::class)
     override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        // Media3 reports a removed session once more, and would answer it by
+        // taking down the foreground, which a waiting player still needs.
+        if (session === idleReleasedSession) return
         // Media3 asks for the foreground while the player still reports
         // playWhenReady, and for some time after, and starts the service to
         // get it. On exit nothing may start it again (#327).
@@ -2686,6 +2712,7 @@ class PlaybackService : MediaLibraryService() {
             }
             InterruptionAction.NONE -> {}
         }
+        updateSessionPresence()
 
         if (transientFocusLoss != null && !AudioInterruptionPolicy.isCallMode(audioMode)) {
             mainHandler.postDelayed(callModeRecheckRunnable, CALL_MODE_RECHECK_MS)
@@ -2875,7 +2902,9 @@ class PlaybackService : MediaLibraryService() {
             return
         }
 
-        forwardingPlayer = MetadataForwardingPlayer(player)
+        // Outlives the session, so a session made again has the track.
+        val forwarding = forwardingPlayer
+            ?: MetadataForwardingPlayer(player).also { forwardingPlayer = it }
 
         // Create PendingIntent for notification tap - opens MainActivity
         val sessionActivityIntent = Intent(this, MainActivity::class.java).apply {
@@ -2888,11 +2917,84 @@ class PlaybackService : MediaLibraryService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        mediaSession = MediaLibrarySession.Builder(this, forwardingPlayer!!, LibraryCallback())
+        mediaSession = MediaLibrarySession.Builder(this, forwarding, LibraryCallback())
             .setSessionActivity(sessionActivityPendingIntent)
             .build()
 
         Log.d(TAG, "MediaLibrarySession initialized with browse tree support")
+    }
+
+    // When the group last stopped playing (elapsedRealtime), for the grace
+    // period of IdleSessionPolicy.
+    private var wasPlaying = false
+    private var playbackStoppedAt: Long? = null
+
+    private val idleSessionRelease = Runnable { releaseIdleSession() }
+
+    // The last session released while idle
+    private var idleReleasedSession: MediaSession? = null
+
+    private fun isGroupPlaying(): Boolean =
+        _playbackState.value.playbackState == PlaybackStateType.PLAYING
+
+    /**
+     * Make the media session, or plan its release, as [IdleSessionPolicy] says.
+     * The connection, the listener and the foreground are not touched: the
+     * player stays available to the server without a session.
+     */
+    private fun updateSessionPresence() {
+        if (isDestroyed || exiting || !isTvDevice()) return
+        val now = SystemClock.elapsedRealtime()
+        val playing = isGroupPlaying()
+        if (wasPlaying && !playing) playbackStoppedAt = now
+        wasPlaying = playing
+
+        mainHandler.removeCallbacks(idleSessionRelease)
+        val delayMs = IdleSessionPolicy.releaseDelayMs(
+            isTv = true,
+            appVisible = AppVisibility.visible.value,
+            playing = playing,
+            otherAppHoldsOutput = otherAppHoldsOutput,
+            msSinceStopped = playbackStoppedAt?.let { now - it },
+        )
+        if (delayMs == null) {
+            publishSession()
+        } else if (mediaSession != null) {
+            mainHandler.postDelayed(idleSessionRelease, delayMs)
+        }
+    }
+
+    /** Have a media session, known to Media3 so that it posts its controls. */
+    private fun publishSession() {
+        if (mediaSession == null) {
+            initializeMediaSession()
+            broadcastSessionExtras()
+        }
+        mediaSession?.let { if (!isSessionAdded(it)) addSession(it) }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun releaseIdleSession() {
+        if (isDestroyed || exiting) return
+        // The change that makes it needed again may not have been collected yet.
+        if (AppVisibility.visible.value || (isGroupPlaying() && !otherAppHoldsOutput)) return
+        val session = mediaSession ?: return
+        Log.i(TAG, "Nothing playing and not on screen - releasing the media session")
+        mediaSession = null
+        idleReleasedSession = session
+        sessionReleases++
+        if (isSessionAdded(session)) removeSession(session)
+        session.release()
+        // Media3's notification belongs to the released session. Ours takes
+        // the foreground over first, so the service never leaves it.
+        if (isConnectedOrReconnecting() || connectionMode.isAdvertising) {
+            startForegroundServiceWithNotification(
+                connectedServerName(),
+                reconnecting = coordinator.reconnectStatus.value is ReconnectStatus.Attempting,
+            )
+        }
+        NotificationManagerCompat.from(this)
+            .cancel(DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID)
     }
 
     internal inner class LibraryCallback : MediaLibrarySession.Callback {
@@ -3562,6 +3664,12 @@ class PlaybackService : MediaLibraryService() {
             if (sendSpinPlayer != null) {
                 Log.d(TAG, "Creating MediaSession for external caller")
                 initializeMediaSession()
+                // On a TV it may have been released while idle: give the new
+                // one the state, and release it again if nothing needs it.
+                if (isTvDevice()) {
+                    broadcastSessionExtras()
+                    mainHandler.post { updateSessionPresence() }
+                }
             }
             Log.i(TAG, "Recovery result: mediaSession=${mediaSession != null}")
         }

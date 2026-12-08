@@ -134,6 +134,8 @@ class MainActivity : AppCompatActivity() {
     // Provides playback control and state observation
     private var mediaControllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
+    // PlaybackService.sessionReleases when the controller was last built
+    private var controllerSessionReleases = 0
 
     // User manually disconnected flag - when true, blocks auto-connect to default server
     // Set when user taps "Switch Server" or manually selects a different server while connected
@@ -721,6 +723,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        rebuildControllerIfSessionReleased()
         // Notify pinger of foreground state for adaptive intervals
         defaultServerPinger?.onForegroundChanged(true)
     }
@@ -1087,6 +1090,7 @@ class MainActivity : AppCompatActivity() {
      * - Custom commands (connect, disconnect, volume)
      */
     private fun initializeMediaController() {
+        controllerSessionReleases = PlaybackService.sessionReleases
         // Create session token for our PlaybackService
         val sessionToken = SessionToken(
             this,
@@ -1134,11 +1138,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * On a TV the service releases its media session while the app is away
+     * and nothing plays, which disconnects the controller. Build a new one,
+     * which has the service make a session again.
+     */
+    private fun rebuildControllerIfSessionReleased() {
+        val future = mediaControllerFuture ?: return
+        if (controllerSessionReleases == PlaybackService.sessionReleases) return
+        MediaController.releaseFuture(future)
+        mediaController = null
+        initializeMediaController()
+    }
+
+    /**
      * Listener for MediaController connection events and session extras.
      */
     private inner class MediaControllerListener : MediaController.Listener {
         override fun onDisconnected(controller: MediaController) {
             Log.d(TAG, "MediaController disconnected from service")
+            if (controller === mediaController) mediaController = null
         }
 
         /**

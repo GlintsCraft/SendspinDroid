@@ -31,6 +31,7 @@ internal fun deleteLegacyMusicAssistantPrefs(context: Context) {
 class SendSpinApp : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
+        registerActivityLifecycleCallbacks(AppVisibility)
         deleteLegacyMusicAssistantPrefs(this)
         // Initialize logging and install crash capture as early as possible, so
         // startup-path issues are captured and an unexpected exit can be reported
